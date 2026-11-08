@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 pub const MONITOR_PORT: u16 = 7799;
@@ -40,11 +41,17 @@ impl MonitorSession {
     }
 }
 
+/// Renode's monitor and the WPP pipe listen on fixed ports, so one test binary
+/// runs one such Renode at a time, whichever tests it holds.
+static FIXED_PORTS: Mutex<()> = Mutex::new(());
+
 pub struct Renode {
     child: Child,
     _stdin: Option<ChildStdin>,
-    monitor: std::sync::Mutex<Option<TcpStream>>,
+    monitor: Mutex<Option<TcpStream>>,
     pub directory: PathBuf,
+    // Released only after Drop has killed the child, so the ports are free.
+    _ports: MutexGuard<'static, ()>,
 }
 
 impl Drop for Renode {
@@ -54,12 +61,58 @@ impl Drop for Renode {
     }
 }
 
+/// Which pair of physical cores a Renode instance runs on, so that instances
+/// running side by side do not share one.
+#[derive(Clone, Copy)]
+pub struct CoreSlot(pub usize);
+
+const CORES_PER_RENODE: usize = 2;
+
+/// The logical CPUs of the `slot`th pair of physical cores, counted from the
+/// last core this process may run on.
+fn renode_cpus(slot: CoreSlot) -> String {
+    let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status is readable");
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .expect("the kernel reports the CPUs this process may use");
+    let mut cores: Vec<String> = Vec::new();
+    for range in allowed.trim().split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        for cpu in first.parse::<usize>().unwrap()..=last.parse::<usize>().unwrap() {
+            let siblings = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_cpus_list"))
+                .expect("the kernel reports each CPU's core")
+                .trim()
+                .to_string();
+            if !cores.contains(&siblings) {
+                cores.push(siblings);
+            }
+        }
+    }
+    let end = cores.len().checked_sub(slot.0 * CORES_PER_RENODE).expect("not enough cores for every Renode slot");
+    let start = end.checked_sub(CORES_PER_RENODE).expect("not enough cores for every Renode slot");
+    cores[start..end].join(",")
+}
+
+/// Renode's CPU thread and its time source hand control to each other at every
+/// sync. A thread the scheduler parks on a core in deep idle makes each handoff
+/// wait for that core to wake, which slows everything after for as long as the
+/// thread stays there, and a machine reset creates a new CPU thread that lands
+/// wherever the scheduler puts it. Two physical cores keep Renode's threads on
+/// cores that its own work keeps awake.
+fn renode_command(slot: CoreSlot) -> Command {
+    let mut command = Command::new("taskset");
+    command.arg("-c").arg(renode_cpus(slot)).arg(renode_binary());
+    command
+}
+
 impl Renode {
     /// Renode headless on `script`, with its monitor on MONITOR_PORT and its
     /// output in `directory`'s log.
     pub fn start(directory: &Path, script: &str) -> Renode {
+        let ports = FIXED_PORTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let log = fs::File::create(directory.join("log")).unwrap();
-        let mut child = Command::new(renode_binary())
+        let mut child = renode_command(CoreSlot(0))
             .current_dir(directory)
             .args(["--disable-xwt", "--port", &MONITOR_PORT.to_string(), "-e"])
             .arg(script)
@@ -70,7 +123,31 @@ impl Renode {
             .spawn()
             .expect("Renode starts");
         let stdin = child.stdin.take();
-        Renode { child, _stdin: stdin, monitor: Default::default(), directory: directory.to_path_buf() }
+        Renode { child, _stdin: stdin, monitor: Default::default(), directory: directory.to_path_buf(), _ports: ports }
+    }
+
+    /// Renode on a script that runs to its own `quit`, with no monitor port, so
+    /// several can run at once. Returns once Renode has exited.
+    pub fn run_to_end(directory: &Path, script: &str, slot: CoreSlot, timeout: Duration) {
+        let log = fs::File::create(directory.join("log")).unwrap();
+        let mut child = renode_command(slot)
+            .current_dir(directory)
+            .args(["--disable-xwt", "--console", "-e"])
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("Renode starts");
+        let deadline = Instant::now() + timeout;
+        while child.try_wait().expect("Renode is waitable").is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Renode did not finish {script:?} within {}s", timeout.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     pub fn wait_for(&self, needle: &str, timeout: Duration) -> Result<(), String> {
@@ -241,8 +318,16 @@ pub fn symbol_address(elf: &Path, want: &str) -> u64 {
     panic!("{} defines no {want}", elf.display());
 }
 
+static RELINKED: Once = Once::new();
+
 /// Link the source kernel against the app blob, for the rigs that run the result.
+/// Once per test binary: the link rewrites renode-sim/out, which another test
+/// may be reading, and the same inputs give the same image.
 pub fn relink() {
+    RELINKED.call_once(link_source_kernel);
+}
+
+fn link_source_kernel() {
     let relink = Command::new(repository().join("renode-sim/abi/relink.sh"))
         .output()
         .expect("abi/relink.sh runs");
@@ -281,7 +366,9 @@ pub fn scratch(name: &str) -> PathBuf {
     for entry in fs::read_dir(source).expect("renode-sim is readable") {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == "out" || name == "scripts" {
+        // A run writes its own `log` here, and a link would send every run's log
+        // into the one file in renode-sim.
+        if name == "out" || name == "scripts" || name == "log" {
             continue;
         }
         let target = directory.join(&name);
