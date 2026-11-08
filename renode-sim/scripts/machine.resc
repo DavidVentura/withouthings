@@ -23,8 +23,15 @@ runMacro $imagePatches
 sysbus.nvmc SnapshotProtectedRegion 0x0 0x27000
 # Peripheral state below is lost on SYSRESETREQ (the app's fault handler
 # resets), so it lives in the machine's reset macro, which Renode re-runs then.
+# The debug cable holding P0.08 high is what gives the watch a console, and pin
+# levels do not survive a reset. A run that drives the console redefines this as
+# `sysbus.gpio0 OnGPIO 8 true` so the console comes back after the watch resets.
+macro debugCable
+"""
+"""
 macro reset
 """
+    runMacro $debugCable
     # tickless idle wakes via SEVONPEND (app IRQs are NVIC-disabled inside the
     # sd_nvic critical region). Renode 1.17's NVIC checks the wrong security
     # bank of SCR.SEVONPEND on non-TrustZone cores, so write the bank it reads.
