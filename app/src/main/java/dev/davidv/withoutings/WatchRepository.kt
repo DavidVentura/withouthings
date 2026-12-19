@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
@@ -43,6 +44,19 @@ object WatchRepository {
         _listening.value = on
     }
 
+    // A sender rule has to spell the name exactly as the app does, so the
+    // editor offers the names that have actually arrived.
+    private val _seenSenders = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val seenSenders: StateFlow<Map<String, List<String>>> = _seenSenders.asStateFlow()
+
+    fun sawSender(app: String, sender: String?) {
+        if (sender == null) return
+        _seenSenders.update { seen ->
+            val names = listOf(sender) + seen[app].orEmpty().filter { it != sender }
+            seen + (app to names.take(SEEN_SENDERS_PER_APP))
+        }
+    }
+
     fun setLink(state: LinkState) {
         _link.value = state
         invalidate()
@@ -58,6 +72,8 @@ object WatchRepository {
     }
 
     fun get(): WatchService? = service
+
+    private const val SEEN_SENDERS_PER_APP = 12
 }
 
 class Settings(context: Context) {

@@ -244,6 +244,99 @@ fn a_notification_is_announced_then_served_when_the_watch_asks() {
     cleanup(&path);
 }
 
+fn telegram(key: &str, sender: &str, message: &str, weekday: wpp_ffi::Weekday, hour: u16) -> wpp_ffi::PhoneNotification {
+    wpp_ffi::PhoneNotification {
+        key: key.into(),
+        app: "org.telegram.messenger".into(),
+        sender: Some(sender.into()),
+        title: sender.into(),
+        message: message.into(),
+        category: wpp_ffi::NotificationCategory::Social,
+        weekday,
+        minute_of_day: hour * 60,
+    }
+}
+
+#[test]
+fn only_what_a_rule_admits_reaches_the_watch_and_leaves_with_the_phone() {
+    use wpp_ffi::{Mirrored, NotificationRuleSpec, RuleHours, RuleSchedule, RuleSenders, Weekday};
+
+    let recorder = Arc::new(Recorder::default());
+    let (service, path) = service(&recorder);
+
+    let spec = NotificationRuleSpec {
+        app: "org.telegram.messenger".into(),
+        senders: RuleSenders::Only { names: vec!["Alice".into()] },
+        schedule: RuleSchedule::Weekly {
+            days: vec![
+                Weekday::Monday,
+                Weekday::Tuesday,
+                Weekday::Wednesday,
+                Weekday::Thursday,
+                Weekday::Friday,
+            ],
+            hours: RuleHours::Between { start_minute: 16 * 60, end_minute: 19 * 60 },
+        },
+    };
+    let id = service.add_notification_rule(spec.clone()).unwrap();
+    assert_eq!(service.notification_rules().unwrap()[0].spec, spec);
+
+    let mirror = |n| service.mirror_phone_notification(n).unwrap();
+    assert_eq!(mirror(telegram("bob", "Bob", "hi", Weekday::Monday, 17)), Mirrored::Filtered);
+    assert_eq!(mirror(telegram("alice", "Alice", "hi", Weekday::Saturday, 17)), Mirrored::Filtered);
+    assert_eq!(mirror(telegram("alice", "Alice", "hi", Weekday::Monday, 12)), Mirrored::Filtered);
+    assert!(recorder.announced.lock().unwrap().is_empty());
+
+    assert_eq!(mirror(telegram("alice", "Alice", "hi", Weekday::Monday, 17)), Mirrored::Announced);
+    assert_eq!(mirror(telegram("alice", "Alice", "hi", Weekday::Monday, 17)), Mirrored::Unchanged);
+    assert_eq!(mirror(telegram("alice", "Alice", "still there?", Weekday::Monday, 17)), Mirrored::Announced);
+    let announced = recorder.announced.lock().unwrap().clone();
+    assert_eq!(
+        announced.iter().map(|a| a[0]).collect::<Vec<_>>(),
+        vec![0, 2, 0],
+        "added, then the update taken down and put up again"
+    );
+
+    service.withdraw_phone_notification("alice".into());
+    assert_eq!(recorder.announced.lock().unwrap().last().unwrap()[0], 2, "removed");
+
+    service.delete_notification_rule(id).unwrap();
+    assert_eq!(mirror(telegram("alice", "Alice", "hi", Weekday::Monday, 17)), Mirrored::Filtered);
+
+    cleanup(&path);
+}
+
+#[test]
+fn a_malformed_rule_is_refused() {
+    use wpp_ffi::{NotificationRuleSpec, RuleHours, RuleSchedule, RuleSenders};
+
+    let recorder = Arc::new(Recorder::default());
+    let (service, path) = service(&recorder);
+    let refused = |spec| matches!(service.add_notification_rule(spec), Err(WatchError::Refused { .. }));
+
+    let base = NotificationRuleSpec {
+        app: "org.telegram.messenger".into(),
+        senders: RuleSenders::Anyone,
+        schedule: RuleSchedule::Always,
+    };
+    assert!(refused(NotificationRuleSpec { app: " ".into(), ..base.clone() }));
+    assert!(refused(NotificationRuleSpec { senders: RuleSenders::Only { names: vec![] }, ..base.clone() }));
+    assert!(refused(NotificationRuleSpec {
+        schedule: RuleSchedule::Weekly { days: vec![], hours: RuleHours::AllDay },
+        ..base.clone()
+    }));
+    assert!(refused(NotificationRuleSpec {
+        schedule: RuleSchedule::Weekly {
+            days: vec![wpp_ffi::Weekday::Monday],
+            hours: RuleHours::Between { start_minute: 60, end_minute: 60 },
+        },
+        ..base.clone()
+    }));
+    assert!(service.notification_rules().unwrap().is_empty());
+
+    cleanup(&path);
+}
+
 #[test]
 fn a_long_message_is_split_across_data_source_fragments() {
     use wpp_ffi::NotificationCategory;

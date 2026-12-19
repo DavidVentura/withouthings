@@ -14,6 +14,9 @@ use wpp::client::{
 use wpp::signal::{EcgMeasure, MeasureType, Recording, SampleFormat, Signal, SignalKind};
 use wpp::sleep::StageWindow;
 use wpp::client::Mac;
+use wpp::notification_rules::{
+    AppId, DailyWindow, Hours, MinuteOfDay, Rule, Schedule, SenderName, Senders, Weekdays,
+};
 use wpp::objects::TrackerUser;
 use wpp::sport::SportId;
 use wpp::track::Fix;
@@ -83,7 +86,7 @@ macro_rules! row_id {
     };
 }
 
-row_id!(DeviceId, WorkoutId, EcgId);
+row_id!(DeviceId, WorkoutId, EcgId, RuleId);
 
 fn millis(r: &rusqlite::Row<'_>, column: usize) -> Result<UnixMillis, Error> {
     Ok(UnixMillis(r.get(column)?))
@@ -169,6 +172,57 @@ impl SetBoundary {
 pub struct MarkerRow {
     pub at: UnixMillis,
     pub boundary: SetBoundary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRule {
+    pub id: RuleId,
+    pub rule: Rule,
+}
+
+fn schedule_columns(schedule: Schedule) -> (Option<u8>, Option<u16>, Option<u16>) {
+    match schedule {
+        Schedule::Always => (None, None, None),
+        Schedule::Weekly { days, hours: Hours::AllDay } => (Some(days.bits()), None, None),
+        Schedule::Weekly { days, hours: Hours::Between(window) } => (
+            Some(days.bits()),
+            Some(window.start().get()),
+            Some(window.end().get()),
+        ),
+    }
+}
+
+fn rule_schedule(r: &rusqlite::Row<'_>) -> Result<Schedule, Error> {
+    let days: Option<u8> = r.get(2)?;
+    let start: Option<u16> = r.get(3)?;
+    let end: Option<u16> = r.get(4)?;
+    let Some(days) = days else {
+        return Ok(Schedule::Always);
+    };
+    let days = Weekdays::from_bits(days).map_err(|e| corrupt(2, e))?;
+    let hours = match (start, end) {
+        (None, None) => Hours::AllDay,
+        (Some(start), Some(end)) => {
+            let start = MinuteOfDay::new(start).map_err(|e| corrupt(3, e))?;
+            let end = MinuteOfDay::new(end).map_err(|e| corrupt(4, e))?;
+            Hours::Between(DailyWindow::new(start, end).map_err(|e| corrupt(3, e))?)
+        }
+        _ => return Err(corrupt(3, "a window with only one end")),
+    };
+    Ok(Schedule::Weekly { days, hours })
+}
+
+fn insert_senders(tx: &Connection, id: RuleId, senders: &Senders) -> Result<(), Error> {
+    let Senders::Only(names) = senders else {
+        return Ok(());
+    };
+    for name in names {
+        tx.execute(
+            "INSERT OR IGNORE INTO notification_rule_sender (rule_id, name) VALUES (?1, ?2)",
+            params![id, name.as_str()],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1217,6 +1271,85 @@ impl Store {
         Ok(())
     }
 
+    pub fn notification_rules(&self) -> Result<Vec<StoredRule>, Error> {
+        let mut senders: HashMap<RuleId, Vec<SenderName>> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rule_id, name FROM notification_rule_sender ORDER BY rule_id, name")?;
+        let rows = stmt.query_map([], |r| {
+            let id: RuleId = r.get(0)?;
+            let name: String = r.get(1)?;
+            let name = SenderName::parse(&name).map_err(|e| corrupt(1, e))?;
+            Ok((id, name))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            senders.entry(id).or_default().push(name);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, app, days, start_minute, end_minute FROM notification_rule ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: RuleId = r.get(0)?;
+            let app: String = r.get(1)?;
+            let app = AppId::parse(&app).map_err(|e| corrupt(1, e))?;
+            Ok((id, app, rule_schedule(r)?))
+        })?;
+        rows.map(|row| {
+            let (id, app, schedule) = row?;
+            let senders = match senders.remove(&id) {
+                None => Senders::Anyone,
+                Some(names) => Senders::Only(names),
+            };
+            Ok(StoredRule {
+                id,
+                rule: Rule { app, senders, schedule },
+            })
+        })
+        .collect()
+    }
+
+    pub fn add_notification_rule(&mut self, rule: &Rule) -> Result<RuleId, Error> {
+        let (days, start, end) = schedule_columns(rule.schedule);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO notification_rule (app, days, start_minute, end_minute)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rule.app.as_str(), days, start, end],
+        )?;
+        let id = RuleId(tx.last_insert_rowid());
+        insert_senders(&tx, id, &rule.senders)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn replace_notification_rule(&mut self, id: RuleId, rule: &Rule) -> Result<(), Error> {
+        let (days, start, end) = schedule_columns(rule.schedule);
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE notification_rule
+                SET app = ?2, days = ?3, start_minute = ?4, end_minute = ?5
+              WHERE id = ?1",
+            params![id, rule.app.as_str(), days, start, end],
+        )?;
+        if changed == 0 {
+            return Err(Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "DELETE FROM notification_rule_sender WHERE rule_id = ?1",
+            params![id],
+        )?;
+        insert_senders(&tx, id, &rule.senders)?;
+        tx.commit()
+    }
+
+    pub fn delete_notification_rule(&self, id: RuleId) -> Result<(), Error> {
+        self.conn
+            .execute("DELETE FROM notification_rule WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn mark_set(
         &self,
         device_id: DeviceId,
@@ -1792,6 +1925,73 @@ mod tests {
             .windowed_max(device, kind, &edges(&[1000, 2000, 3000, 4000]))
             .unwrap();
         assert_eq!(found, vec![Some(88), Some(71), None]);
+    }
+
+    fn telegram_rule(senders: Senders, schedule: Schedule) -> Rule {
+        Rule {
+            app: AppId::parse("org.telegram.messenger").unwrap(),
+            senders,
+            schedule,
+        }
+    }
+
+    #[test]
+    fn notification_rules_round_trip_every_schedule_and_sender_shape() {
+        use wpp::notification_rules::Weekday;
+        let mut store = Store::open_in_memory().unwrap();
+        let weekdays = Weekdays::of(&Weekday::ALL[..5]).unwrap();
+        let window = DailyWindow::new(
+            MinuteOfDay::new(16 * 60).unwrap(),
+            MinuteOfDay::new(19 * 60).unwrap(),
+        )
+        .unwrap();
+        let rules = [
+            telegram_rule(
+                Senders::only(vec![SenderName::parse("Alice").unwrap()]).unwrap(),
+                Schedule::Weekly { days: weekdays, hours: Hours::Between(window) },
+            ),
+            telegram_rule(Senders::Anyone, Schedule::Always),
+            telegram_rule(
+                Senders::only(vec![
+                    SenderName::parse("Alice").unwrap(),
+                    SenderName::parse("Bob").unwrap(),
+                ])
+                .unwrap(),
+                Schedule::Weekly { days: weekdays, hours: Hours::AllDay },
+            ),
+        ];
+        let ids: Vec<RuleId> = rules
+            .iter()
+            .map(|rule| store.add_notification_rule(rule).unwrap())
+            .collect();
+        let stored = store.notification_rules().unwrap();
+        assert_eq!(stored.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+        assert_eq!(stored.iter().map(|s| s.rule.clone()).collect::<Vec<_>>(), rules);
+    }
+
+    #[test]
+    fn replacing_a_rule_swaps_its_senders_and_deleting_takes_them_too() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = store
+            .add_notification_rule(&telegram_rule(
+                Senders::only(vec![SenderName::parse("Alice").unwrap()]).unwrap(),
+                Schedule::Always,
+            ))
+            .unwrap();
+        let replacement = telegram_rule(
+            Senders::only(vec![SenderName::parse("Bob").unwrap()]).unwrap(),
+            Schedule::Always,
+        );
+        store.replace_notification_rule(id, &replacement).unwrap();
+        assert_eq!(store.notification_rules().unwrap()[0].rule, replacement);
+
+        store.delete_notification_rule(id).unwrap();
+        assert!(store.notification_rules().unwrap().is_empty());
+        assert_eq!(store.count("notification_rule_sender").unwrap(), 0);
+        assert!(matches!(
+            store.replace_notification_rule(id, &replacement),
+            Err(Error::QueryReturnedNoRows)
+        ));
     }
 
     #[test]

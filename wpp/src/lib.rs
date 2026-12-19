@@ -10,6 +10,7 @@ pub mod energy;
 pub mod frame;
 pub mod heart;
 pub mod image;
+pub mod notification_rules;
 pub mod objects;
 pub mod pairing;
 pub mod rhythm;

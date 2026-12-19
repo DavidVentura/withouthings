@@ -28,13 +28,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
+import androidx.navigation.NavType
 import androidx.navigation.compose.composable
+import androidx.navigation.navArgument
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.davidv.withoutings.ble.PairingSession
 import dev.davidv.withoutings.ble.PairingStage
 import dev.davidv.withoutings.ble.WatchConnectionService
 import dev.davidv.withoutings.ui.ActivitiesScreen
+import dev.davidv.withoutings.ui.NotificationRuleScreen
+import dev.davidv.withoutings.ui.NotificationRulesScreen
 import dev.davidv.withoutings.ui.AfibAlertScreen
 import dev.davidv.withoutings.ui.ActivityDetailScreen
 import dev.davidv.withoutings.ui.AppSettingsScreen
@@ -78,6 +82,10 @@ private object Routes {
     const val WATCH_SENSORS = "watch-sensors"
     const val WATCH_ACTIVITIES = "watch-activities"
     const val WATCH_SCREENS = "watch-screens"
+    const val NOTIFICATION_RULES = "notification-rules"
+    const val NEW_NOTIFICATION_RULE = "notification-rule/new"
+    const val NOTIFICATION_RULE = "notification-rule/{id}"
+    fun notificationRule(id: Long) = "notification-rule/$id"
 }
 
 private const val CLOCK_TICK_MS = 1_000L
@@ -415,6 +423,7 @@ private fun Navigation(
                         model.showMetric(MetricStyle.Battery)
                         nav.navigate(Routes.METRIC)
                     },
+                    onOpenNotificationRules = { nav.navigate(Routes.NOTIFICATION_RULES) },
                     onOpenUser = { nav.navigate(Routes.WATCH_USER) },
                     onOpenSensors = {
                         model.requestDeviceConfig()
@@ -429,6 +438,45 @@ private fun Navigation(
                         nav.navigate(Routes.WATCH_SCREENS)
                     },
                     debugContent = { if (BuildConfig.DEBUG) FlashDumpCard(model) },
+                )
+            }
+
+            composable(Routes.NOTIFICATION_RULES) {
+                NotificationRulesScreen(
+                    rules = state.notificationRules,
+                    onAdd = { nav.navigate(Routes.NEW_NOTIFICATION_RULE) },
+                    onEdit = { nav.navigate(Routes.notificationRule(it)) },
+                    onDelete = { model.deleteNotificationRule(it) },
+                    onBack = { nav.popBackStack() },
+                )
+            }
+
+            composable(Routes.NEW_NOTIFICATION_RULE) {
+                val seen by WatchRepository.seenSenders.collectAsState()
+                NotificationRuleScreen(
+                    existing = null,
+                    seenSenders = seen,
+                    onSave = { model.addNotificationRule(it) },
+                    onBack = { nav.popBackStack() },
+                )
+            }
+
+            composable(
+                Routes.NOTIFICATION_RULE,
+                arguments = listOf(navArgument("id") { type = NavType.LongType }),
+            ) { entry ->
+                val id = entry.arguments!!.getLong("id")
+                val rule = state.notificationRules.firstOrNull { it.id == id }
+                if (rule == null) {
+                    LaunchedEffect(id) { nav.popBackStack() }
+                    return@composable
+                }
+                val seen by WatchRepository.seenSenders.collectAsState()
+                NotificationRuleScreen(
+                    existing = rule.spec,
+                    seenSenders = seen,
+                    onSave = { model.replaceNotificationRule(id, it) },
+                    onBack = { nav.popBackStack() },
                 )
             }
 

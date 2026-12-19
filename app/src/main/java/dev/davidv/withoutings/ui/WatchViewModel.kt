@@ -30,6 +30,8 @@ import uniffi.wpp_ffi.AfibEpisode
 import uniffi.wpp_ffi.DetectedActivity
 import uniffi.wpp_ffi.NotificationCategory
 import uniffi.wpp_ffi.NotificationConfig
+import uniffi.wpp_ffi.NotificationRule
+import uniffi.wpp_ffi.NotificationRuleSpec
 import uniffi.wpp_ffi.EcgRecording
 import uniffi.wpp_ffi.EcgSummary
 import uniffi.wpp_ffi.HrPoint
@@ -118,6 +120,7 @@ data class UiState(
     val features: List<HealthFeature> = emptyList(),
     val respiratoryScan: ArmedScan? = null,
     val notifications: NotificationConfig? = null,
+    val notificationRules: List<NotificationRule> = emptyList(),
     val hrWindow: LongRange = 0L..0L,
     val workoutTemp: List<ChartPoint> = emptyList(),
     val liveRoute: Route? = null,
@@ -559,6 +562,7 @@ class WatchViewModel : ViewModel() {
             features = service.healthFeatures(),
             respiratoryScan = service.respiratoryScan(),
             notifications = service.notificationConfig(),
+            notificationRules = service.notificationRules(),
             latest = MetricStyle.entries.mapNotNull { entry ->
                 service.latestValue(entry.metric)
                     ?.let { entry to ChartPoint(it.atMs, it.value) }
@@ -990,6 +994,33 @@ class WatchViewModel : ViewModel() {
                 service.setNotifications(enabled)
                 service.setHealthFeature(NOTIFICATION_FEATURE, enabled)
             }
+        }
+    }
+
+    fun addNotificationRule(spec: NotificationRuleSpec) {
+        val service = WatchRepository.get() ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { service.addNotificationRule(spec) } }
+                .onFailure { Log.e(TAG, "notification rule: refused", it) }
+            WatchRepository.invalidate()
+        }
+    }
+
+    fun replaceNotificationRule(id: Long, spec: NotificationRuleSpec) {
+        val service = WatchRepository.get() ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { service.replaceNotificationRule(id, spec) } }
+                .onFailure { Log.e(TAG, "notification rule: refused", it) }
+            WatchRepository.invalidate()
+        }
+    }
+
+    fun deleteNotificationRule(id: Long) {
+        val service = WatchRepository.get() ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { service.deleteNotificationRule(id) } }
+                .onFailure { Log.e(TAG, "notification rule: not deleted", it) }
+            WatchRepository.invalidate()
         }
     }
 

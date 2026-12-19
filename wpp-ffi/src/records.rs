@@ -1,5 +1,6 @@
 use wpp::activity;
 use wpp::ancs;
+use wpp::notification_rules as rules;
 use wpp::client::{Phase, SampleKind, Source};
 use wpp::image::Mono;
 use wpp::sport::{self, SportId};
@@ -804,4 +805,178 @@ impl LocationFix {
             bearing_cdeg: self.bearing_cdeg,
         }
     }
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl From<Weekday> for rules::Weekday {
+    fn from(day: Weekday) -> rules::Weekday {
+        match day {
+            Weekday::Monday => rules::Weekday::Monday,
+            Weekday::Tuesday => rules::Weekday::Tuesday,
+            Weekday::Wednesday => rules::Weekday::Wednesday,
+            Weekday::Thursday => rules::Weekday::Thursday,
+            Weekday::Friday => rules::Weekday::Friday,
+            Weekday::Saturday => rules::Weekday::Saturday,
+            Weekday::Sunday => rules::Weekday::Sunday,
+        }
+    }
+}
+
+impl From<rules::Weekday> for Weekday {
+    fn from(day: rules::Weekday) -> Weekday {
+        match day {
+            rules::Weekday::Monday => Weekday::Monday,
+            rules::Weekday::Tuesday => Weekday::Tuesday,
+            rules::Weekday::Wednesday => Weekday::Wednesday,
+            rules::Weekday::Thursday => Weekday::Thursday,
+            rules::Weekday::Friday => Weekday::Friday,
+            rules::Weekday::Saturday => Weekday::Saturday,
+            rules::Weekday::Sunday => Weekday::Sunday,
+        }
+    }
+}
+
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum RuleSenders {
+    Anyone,
+    Only { names: Vec<String> },
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleHours {
+    AllDay,
+    /// Minutes since midnight; an end at or before the start runs past
+    /// midnight into the next day.
+    Between { start_minute: u16, end_minute: u16 },
+}
+
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum RuleSchedule {
+    Always,
+    Weekly { days: Vec<Weekday>, hours: RuleHours },
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRuleSpec {
+    pub app: String,
+    pub senders: RuleSenders,
+    pub schedule: RuleSchedule,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRule {
+    pub id: i64,
+    pub spec: NotificationRuleSpec,
+}
+
+fn refused(err: rules::RuleError) -> WatchError {
+    WatchError::Refused {
+        reason: err.to_string(),
+    }
+}
+
+impl TryFrom<NotificationRuleSpec> for rules::Rule {
+    type Error = WatchError;
+
+    fn try_from(spec: NotificationRuleSpec) -> Result<rules::Rule, WatchError> {
+        let app = rules::AppId::parse(&spec.app).map_err(refused)?;
+        let senders = match spec.senders {
+            RuleSenders::Anyone => rules::Senders::Anyone,
+            RuleSenders::Only { names } => {
+                let names = names
+                    .iter()
+                    .map(|name| rules::SenderName::parse(name))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(refused)?;
+                rules::Senders::only(names).map_err(refused)?
+            }
+        };
+        let schedule = match spec.schedule {
+            RuleSchedule::Always => rules::Schedule::Always,
+            RuleSchedule::Weekly { days, hours } => {
+                let days: Vec<rules::Weekday> = days.into_iter().map(Into::into).collect();
+                let days = rules::Weekdays::of(&days).map_err(refused)?;
+                let hours = match hours {
+                    RuleHours::AllDay => rules::Hours::AllDay,
+                    RuleHours::Between {
+                        start_minute,
+                        end_minute,
+                    } => {
+                        let start = rules::MinuteOfDay::new(start_minute).map_err(refused)?;
+                        let end = rules::MinuteOfDay::new(end_minute).map_err(refused)?;
+                        rules::Hours::Between(rules::DailyWindow::new(start, end).map_err(refused)?)
+                    }
+                };
+                rules::Schedule::Weekly { days, hours }
+            }
+        };
+        Ok(rules::Rule {
+            app,
+            senders,
+            schedule,
+        })
+    }
+}
+
+impl From<rules::Rule> for NotificationRuleSpec {
+    fn from(rule: rules::Rule) -> NotificationRuleSpec {
+        let senders = match rule.senders {
+            rules::Senders::Anyone => RuleSenders::Anyone,
+            rules::Senders::Only(names) => RuleSenders::Only {
+                names: names.iter().map(|n| n.as_str().to_owned()).collect(),
+            },
+        };
+        let schedule = match rule.schedule {
+            rules::Schedule::Always => RuleSchedule::Always,
+            rules::Schedule::Weekly { days, hours } => RuleSchedule::Weekly {
+                days: days.days().into_iter().map(Into::into).collect(),
+                hours: match hours {
+                    rules::Hours::AllDay => RuleHours::AllDay,
+                    rules::Hours::Between(window) => RuleHours::Between {
+                        start_minute: window.start().get(),
+                        end_minute: window.end().get(),
+                    },
+                },
+            },
+        };
+        NotificationRuleSpec {
+            app: rule.app.as_str().to_owned(),
+            senders,
+            schedule,
+        }
+    }
+}
+
+/// One of the phone's notifications, as the listener read it.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct PhoneNotification {
+    /// The phone's key for it, the same across updates.
+    pub key: String,
+    pub app: String,
+    /// Who wrote it, for apps that say; what rules limited to senders match.
+    pub sender: Option<String>,
+    pub title: String,
+    pub message: String,
+    pub category: NotificationCategory,
+    pub weekday: Weekday,
+    pub minute_of_day: u16,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mirrored {
+    /// No rule admits it.
+    Filtered,
+    /// Already on the watch as it stands.
+    Unchanged,
+    Announced,
 }

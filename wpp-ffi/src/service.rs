@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wpp::activity;
-use wpp::ancs::{self, NotificationCenter, NotificationId};
+use wpp::ancs::{self, NotificationCenter, NotificationId, PhoneKey};
+use wpp::notification_rules as rules;
 use wpp::capture::{FrameReassembler, StreamItem};
 use wpp::client::{
     Action, Client, Credentials, Event, Feature, FeatureId, FeatureSchedule, Mac, SampleKind, Secret,
@@ -18,7 +19,7 @@ use wpp::watch_config::{
     RESPIRATORY_SCAN_MONITORING, SCAN_WINDOW,
 };
 use wpp::Frame;
-use wpp_store::{report, DeviceId, EcgId, SetBoundary, Store, Trim, WorkoutId};
+use wpp_store::{report, DeviceId, EcgId, RuleId, SetBoundary, Store, Trim, WorkoutId};
 
 use crate::records::*;
 use crate::route::RouteTrack;
@@ -943,6 +944,105 @@ impl WatchService {
             .lock()
             .unwrap()
             .dismiss(NotificationId(id));
+        if let Some(announcement) = announcement {
+            self.ancs.announce(announcement.to_vec());
+        }
+    }
+
+    pub fn notification_rules(&self) -> Result<Vec<NotificationRule>, WatchError> {
+        let store = self.store.lock().unwrap();
+        Ok(store
+            .notification_rules()?
+            .into_iter()
+            .map(|stored| NotificationRule {
+                id: stored.id.0,
+                spec: stored.rule.into(),
+            })
+            .collect())
+    }
+
+    pub fn add_notification_rule(&self, spec: NotificationRuleSpec) -> Result<i64, WatchError> {
+        let rule = rules::Rule::try_from(spec)?;
+        let mut store = self.store.lock().unwrap();
+        Ok(store.add_notification_rule(&rule)?.0)
+    }
+
+    pub fn replace_notification_rule(
+        &self,
+        id: i64,
+        spec: NotificationRuleSpec,
+    ) -> Result<(), WatchError> {
+        let rule = rules::Rule::try_from(spec)?;
+        let mut store = self.store.lock().unwrap();
+        Ok(store.replace_notification_rule(RuleId(id), &rule)?)
+    }
+
+    pub fn delete_notification_rule(&self, id: i64) -> Result<(), WatchError> {
+        let store = self.store.lock().unwrap();
+        Ok(store.delete_notification_rule(RuleId(id))?)
+    }
+
+    /// Puts one of the phone's notifications on the watch if a rule admits it,
+    /// replacing what an earlier version of it put there.
+    pub fn mirror_phone_notification(
+        &self,
+        notification: PhoneNotification,
+    ) -> Result<Mirrored, WatchError> {
+        let arrival = rules::Arrival {
+            app: rules::AppId::parse(&notification.app).map_err(|e| WatchError::Refused {
+                reason: e.to_string(),
+            })?,
+            sender: notification
+                .sender
+                .as_deref()
+                .map(rules::SenderName::parse)
+                .transpose()
+                .map_err(|e| WatchError::Refused {
+                    reason: e.to_string(),
+                })?,
+            at: rules::LocalMoment {
+                weekday: notification.weekday.into(),
+                minute: rules::MinuteOfDay::new(notification.minute_of_day).map_err(|e| {
+                    WatchError::Refused {
+                        reason: e.to_string(),
+                    }
+                })?,
+            },
+        };
+        let admitted: Vec<rules::Rule> = self
+            .store
+            .lock()
+            .unwrap()
+            .notification_rules()?
+            .into_iter()
+            .map(|stored| stored.rule)
+            .collect();
+        if !rules::admits(&admitted, &arrival) {
+            return Ok(Mirrored::Filtered);
+        }
+        let announcements = self.notifications.lock().unwrap().mirror(
+            PhoneKey(notification.key),
+            notification.app,
+            notification.title,
+            String::new(),
+            notification.message,
+            notification.category.into(),
+        );
+        if announcements.is_empty() {
+            return Ok(Mirrored::Unchanged);
+        }
+        for announcement in announcements {
+            self.ancs.announce(announcement.to_vec());
+        }
+        Ok(Mirrored::Announced)
+    }
+
+    pub fn withdraw_phone_notification(&self, key: String) {
+        let announcement = self
+            .notifications
+            .lock()
+            .unwrap()
+            .withdraw(&PhoneKey(key));
         if let Some(announcement) = announcement {
             self.ancs.announce(announcement.to_vec());
         }

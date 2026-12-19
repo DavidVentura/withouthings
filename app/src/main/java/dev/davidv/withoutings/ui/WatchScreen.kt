@@ -54,6 +54,7 @@ fun WatchTab(
     onSync: () -> Unit,
     onReconnect: () -> Unit,
     onOpenBattery: () -> Unit,
+    onOpenNotificationRules: () -> Unit,
     onOpenUser: () -> Unit,
     onOpenSensors: () -> Unit,
     onOpenActivities: () -> Unit,
@@ -112,6 +113,9 @@ fun WatchTab(
             )
 
             NotificationRow(state.notifications, onNotifications)
+            if (state.notifications?.accepted == true) {
+                NavRow("Which notifications", onClick = onOpenNotificationRules)
+            }
 
             Eyebrow("what the watch runs", Modifier.padding(top = 8.dp))
             NavRow("Wearer", onClick = onOpenUser)

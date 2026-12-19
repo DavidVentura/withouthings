@@ -3,6 +3,8 @@ pub const NOTIFICATION_SOURCE_UUID: &str = "10000059-5749-5448-0037-000000000000
 pub const CONTROL_POINT_UUID: &str = "10000058-5749-5448-0037-000000000000";
 pub const DATA_SOURCE_UUID: &str = "1000005a-5749-5448-0037-000000000000";
 
+use std::collections::HashMap;
+
 const EVENT_FLAGS: u8 = 0x02;
 
 const GET_NOTIFICATION_ATTRIBUTES: u8 = 0x00;
@@ -217,10 +219,16 @@ pub fn fragments(payload: &[u8], max_payload: usize) -> Vec<Vec<u8>> {
     payload.chunks(max_payload).map(<[u8]>::to_vec).collect()
 }
 
+/// The phone's own handle for one of its notifications, which stays the same
+/// while the app updates it, as a chat does with every new message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhoneKey(pub String);
+
 #[derive(Debug)]
 pub struct NotificationCenter {
     live: Vec<Notification>,
     next_id: u32,
+    mirrored: HashMap<PhoneKey, NotificationId>,
 }
 
 impl NotificationCenter {
@@ -228,6 +236,7 @@ impl NotificationCenter {
         NotificationCenter {
             live: Vec::new(),
             next_id: 1,
+            mirrored: HashMap::new(),
         }
     }
 
@@ -254,7 +263,42 @@ impl NotificationCenter {
         (id, announcement)
     }
 
+    /// The watch has no update event, so a changed notification is taken
+    /// down and put up again under a fresh id. A repost with nothing new is
+    /// left alone, or every silent refresh on the phone would buzz the wrist.
+    pub fn mirror(
+        &mut self,
+        key: PhoneKey,
+        app_id: String,
+        title: String,
+        subtitle: String,
+        message: String,
+        category: Category,
+    ) -> Vec<[u8; 8]> {
+        let previous = self.mirrored.get(&key).copied();
+        if let Some(shown) = previous.and_then(|id| self.get(id)) {
+            let unchanged = shown.app_id == app_id
+                && shown.title == title
+                && shown.subtitle == subtitle
+                && shown.message == message
+                && shown.category == category;
+            if unchanged {
+                return Vec::new();
+            }
+        }
+        let removed = previous.and_then(|id| self.dismiss(id));
+        let (id, added) = self.post(app_id, title, subtitle, message, category);
+        self.mirrored.insert(key, id);
+        removed.into_iter().chain([added]).collect()
+    }
+
+    pub fn withdraw(&mut self, key: &PhoneKey) -> Option<[u8; 8]> {
+        let id = self.mirrored.remove(key)?;
+        self.dismiss(id)
+    }
+
     pub fn dismiss(&mut self, id: NotificationId) -> Option<[u8; 8]> {
+        self.mirrored.retain(|_, mirrored| *mirrored != id);
         let index = self.live.iter().position(|n| n.id == id)?;
         let notification = self.live.remove(index);
         Some(announcement(EventKind::Removed, &notification))
@@ -417,5 +461,61 @@ mod tests {
             Category::Other,
         );
         assert_ne!(first, second);
+    }
+
+    fn mirror(center: &mut NotificationCenter, key: &str, message: &str) -> Vec<[u8; 8]> {
+        center.mirror(
+            PhoneKey(key.into()),
+            "app".into(),
+            "Alice".into(),
+            String::new(),
+            message.into(),
+            Category::Social,
+        )
+    }
+
+    #[test]
+    fn an_updated_phone_notification_replaces_the_one_on_the_watch() {
+        let mut center = NotificationCenter::new();
+        let first = mirror(&mut center, "chat", "hi");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0][0], EventKind::Added as u8);
+
+        let second = mirror(&mut center, "chat", "are you there?");
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0][0], EventKind::Removed as u8);
+        assert_eq!(second[0][4..], first[0][4..]);
+        assert_eq!(second[1][0], EventKind::Added as u8);
+        assert_eq!(center.live().len(), 1);
+        assert_eq!(center.live()[0].message, "are you there?");
+    }
+
+    #[test]
+    fn a_repost_with_nothing_new_announces_nothing() {
+        let mut center = NotificationCenter::new();
+        mirror(&mut center, "chat", "hi");
+        assert!(mirror(&mut center, "chat", "hi").is_empty());
+    }
+
+    #[test]
+    fn withdrawing_takes_down_only_that_key() {
+        let mut center = NotificationCenter::new();
+        mirror(&mut center, "a", "x");
+        mirror(&mut center, "b", "y");
+        let removed = center.withdraw(&PhoneKey("a".into())).unwrap();
+        assert_eq!(removed[0], EventKind::Removed as u8);
+        assert!(center.withdraw(&PhoneKey("a".into())).is_none());
+        assert_eq!(center.live().len(), 1);
+        assert_eq!(center.live()[0].message, "y");
+    }
+
+    #[test]
+    fn a_key_whose_notification_was_dismissed_posts_afresh() {
+        let mut center = NotificationCenter::new();
+        let id = NotificationId(u32::from_le_bytes(mirror(&mut center, "a", "x")[0][4..].try_into().unwrap()));
+        center.dismiss(id);
+        let again = mirror(&mut center, "a", "x");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0][0], EventKind::Added as u8);
     }
 }
