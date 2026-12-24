@@ -33,3 +33,8 @@ withings.apk
 healthmate-backup/
 
 *.bin
+*.md
+signed/
+run_phone.sh
+tail_phone.sh
+renode_sim/log
