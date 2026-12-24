@@ -1,5 +1,5 @@
 Companion app for Withings devices
 
-You _must_ uninstall the official app if you use this one, or half the events will reach each app.
+You must uninstall the official app if you use this one, or half the events will reach each app.
 
 It's possible to import data from the official app into this, but it's a bit convoluted.
