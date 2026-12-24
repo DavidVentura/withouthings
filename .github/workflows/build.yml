@@ -1,0 +1,23 @@
+name: Build release APK
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./build-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: withoutings-arm64-v8a-unsigned
+          path: release/app-release-unsigned.apk
+          if-no-files-found: error

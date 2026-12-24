@@ -20,8 +20,7 @@ target/*
 # Rust
 /target
 
-# Built by cargo-ndk, not source
-/app/src/main/jniLibs
+/release
 
 # Captures contain the device MAC and association secret
 *.pcap

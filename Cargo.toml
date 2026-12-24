@@ -7,5 +7,9 @@ resolver = "2"
 uniffi = "0.28"
 
 [profile.release]
-# Every phone build is a release build of the native library.
+# Every debug build of the app is a release build of the native library.
 incremental = true
+
+[profile.reproducible]
+inherits = "release"
+incremental = false

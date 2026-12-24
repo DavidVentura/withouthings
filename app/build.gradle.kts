@@ -7,6 +7,8 @@ plugins {
 android {
     namespace = "dev.davidv.withoutings"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
+    ndkVersion = "28.0.13004108"
 
     defaultConfig {
         applicationId = "dev.davidv.withoutings"
@@ -25,6 +27,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            vcsInfo { include = false }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -47,33 +50,61 @@ android {
         compose = true
         buildConfig = true
     }
-
-    sourceSets["main"].java.srcDir(layout.buildDirectory.dir("generated/uniffi"))
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
 }
 
-// The Rust is the app; Gradle only packages it. Both steps hang off preBuild so
-// assembling cannot ship a stale .so or stale bindings.
-val cargoNdk by tasks.registering(Exec::class) {
-    workingDir = rootProject.projectDir
-    commandLine(
-        "cargo", "ndk", "-t", "arm64-v8a", "-o", "app/src/main/jniLibs",
-        "build", "--release", "-p", "wpp-ffi"
-    )
+val cargoHome = providers.environmentVariable("CARGO_HOME")
+    .orElse(providers.systemProperty("user.home").map { "$it/.cargo" })
+
+val pathIndependentRustflags = listOf(
+    "--remap-path-prefix=${rootProject.projectDir}=/withoutings",
+    "--remap-path-prefix=${cargoHome.get()}=/cargo"
+).joinToString("\u001f")
+
+enum class NativeBuild(val buildType: String, val cargoProfile: String) {
+    Debug("debug", "release"),
+    Release("release", "reproducible")
 }
 
-val uniffiBindings by tasks.registering(Exec::class) {
-    dependsOn(cargoNdk)
-    workingDir = rootProject.projectDir
-    commandLine(
-        "cargo", "run", "--quiet", "--release", "-p", "uniffi-bindgen",
-        "--", "generate",
-        "--library", "target/aarch64-linux-android/release/libwpp_ffi.so",
-        "--language", "kotlin",
-        "--out-dir", "app/build/generated/uniffi"
-    )
-}
+// The Rust is the app; Gradle only packages it. Both steps hang off the variant's
+// preBuild so assembling cannot ship a stale .so or stale bindings.
+NativeBuild.values().forEach { native ->
+    val variant = native.buildType.replaceFirstChar(Char::uppercase)
+    val jniLibs = layout.buildDirectory.dir("generated/jniLibs/${native.buildType}")
+    val bindings = layout.buildDirectory.dir("generated/uniffi/${native.buildType}")
 
-tasks.named("preBuild") { dependsOn(uniffiBindings) }
+    val cargoNdk = tasks.register<Exec>("cargoNdk$variant") {
+        workingDir = rootProject.projectDir
+        environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+        if (native == NativeBuild.Release) {
+            environment("CARGO_ENCODED_RUSTFLAGS", pathIndependentRustflags)
+        }
+        commandLine(
+            "cargo", "ndk", "-t", "arm64-v8a", "-o", jniLibs.get().asFile.path,
+            "build", "--locked", "--profile", native.cargoProfile, "-p", "wpp-ffi"
+        )
+    }
+
+    val uniffiBindings = tasks.register<Exec>("uniffiBindings$variant") {
+        dependsOn(cargoNdk)
+        workingDir = rootProject.projectDir
+        commandLine(
+            "cargo", "run", "--quiet", "--locked", "--release", "-p", "uniffi-bindgen",
+            "--", "generate",
+            "--library", "target/aarch64-linux-android/${native.cargoProfile}/libwpp_ffi.so",
+            "--language", "kotlin",
+            "--no-format",
+            "--out-dir", bindings.get().asFile.path
+        )
+    }
+
+    android.sourceSets[native.buildType].jniLibs.srcDir(jniLibs)
+    android.sourceSets[native.buildType].java.srcDir(bindings)
+    tasks.matching { it.name == "pre${variant}Build" }.configureEach { dependsOn(uniffiBindings) }
+}
 
 dependencies {
 
